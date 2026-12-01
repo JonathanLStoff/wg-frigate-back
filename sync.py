@@ -43,7 +43,7 @@ REMOTE_BASE_PATH = os.getenv("REMOTE_BASE_PATH", "/backup/frigate")  # Remote ba
 DAYS_TO_KEEP = int(os.getenv("DAYS_TO_KEEP", 7))
 LOG_FILE = os.getenv("LOG_FILE", "/logs/sync.csv")  # Optional: log to a file
 LOCK_FILE = os.getenv("LOCK_FILE", "/tmp/sync.lock")  # File lock path to prevent overlapping runs
-COMPRESS_FILES = os.getenv("COMPRESS_FILES", "true").lower() == "true"  # Optional: set false to skip zipping .mp4 files
+COMPRESS_FILES = os.getenv("COMPRESS_FILES", "false").lower() == "true"  # Optional: set true to zip non-media files
 DEBUG = os.getenv("DEBUG", "false").lower() == "true"
 # --- END CONFIGURATION ---
 
@@ -384,6 +384,8 @@ class SMBAdapter:
 
 def write_log(status, uploaded, removed, error=""):
     """Append one row per sync run to the CSV log, creating it (with header) if needed."""
+    max_log_bytes = 5 * 1024 * 1024
+    max_log_rows = 10000
     try:
         log_dir = os.path.dirname(LOG_FILE)
         if log_dir:
@@ -394,6 +396,14 @@ def write_log(status, uploaded, removed, error=""):
             if write_header:
                 writer.writerow(["timestamp", "status", "files_uploaded", "files_removed", "error"])
             writer.writerow([datetime.now(timezone.utc).isoformat(), status, uploaded, removed, error])
+
+        if os.path.getsize(LOG_FILE) > max_log_bytes:
+            with open(LOG_FILE, "r", newline="") as f:
+                rows = list(csv.reader(f))
+            if len(rows) > max_log_rows + 1:
+                trimmed = [rows[0]] + rows[-max_log_rows:]
+                with open(LOG_FILE, "w", newline="") as f:
+                    csv.writer(f).writerows(trimmed)
     except OSError as e:
         logger.error(f"Could not write log file {LOG_FILE}: {e}")
 
@@ -461,6 +471,28 @@ def compress_file(local_path):
         raise
 
 
+class RemoteDiskFullError(Exception):
+    """Raised when the remote target reports no space left on device."""
+
+    def __init__(self, message, uploaded=0, removed=0):
+        super().__init__(message)
+        self.uploaded = uploaded
+        self.removed = removed
+
+
+def _is_disk_full(e):
+    """Return True if the exception indicates the remote disk is full."""
+    if getattr(e, "errno", None) == errno.ENOSPC:
+        return True
+    msg = str(e).lower()
+    return (
+        "status_disk_full" in msg
+        or "0xc000007f" in msg
+        or "3221225599" in msg
+        or "not enough space on the disk" in msg
+    )
+
+
 def upload_file(sftp, local_path, remote_path, mtime=None, ensured_dirs=None):
     """Upload a single file with retries, creating directories as needed."""
     max_retries = 3
@@ -476,11 +508,14 @@ def upload_file(sftp, local_path, remote_path, mtime=None, ensured_dirs=None):
             logger.info(f"Uploaded: {local_path} -> {remote_path}")
             return True
         except Exception as e:
-            logger.warning(f"Upload attempt {attempt}/{max_retries} failed for {local_path}: {e}")
             try:
                 sftp.remove(remote_path)
             except Exception:
                 pass
+            if _is_disk_full(e):
+                logger.error(f"Remote disk full while uploading {local_path}: {e}")
+                raise RemoteDiskFullError(f"Remote disk full (STATUS_DISK_FULL): {e}") from e
+            logger.warning(f"Upload attempt {attempt}/{max_retries} failed for {local_path}: {e}")
             if attempt < max_retries:
                 time.sleep(2 * attempt)
             else:
@@ -650,7 +685,10 @@ def sync_frigate_to_sftp():
 
             for file, local_path in eligible_files:
                 local_mtime = int(os.path.getmtime(local_path))
-                remote_filename = f"{file}.zip" if COMPRESS_FILES else file
+                should_compress = COMPRESS_FILES and not file.lower().endswith(
+                    (".mp4", ".mkv", ".jpg", ".jpeg", ".png")
+                )
+                remote_filename = f"{file}.zip" if should_compress else file
                 remote_path = f"{remote_dir}/{remote_filename}"
 
                 # Skip if remote file (compressed or uncompressed) already exists and is up-to-date
@@ -666,7 +704,7 @@ def sync_frigate_to_sftp():
                 if remote_dir not in ensured_dirs:
                     ensure_remote_dir(sftp, remote_dir, ensured_dirs=ensured_dirs)
 
-                if COMPRESS_FILES:
+                if should_compress:
                     zip_path = compress_file(local_path)
                     try:
                         if upload_file(sftp, zip_path, remote_path, mtime=local_mtime, ensured_dirs=ensured_dirs):
@@ -690,6 +728,10 @@ def sync_frigate_to_sftp():
 
         return uploaded_count, failed_count, removed_count
 
+    except RemoteDiskFullError as e:
+        e.uploaded = uploaded_count
+        e.removed = removed_count
+        raise
     except Exception as e:
         logger.error(f"Fatal error during sync: {e}", exc_info=True)
         raise
@@ -732,6 +774,9 @@ if __name__ == "__main__":
 
     try:
         uploaded, failed, removed = sync_frigate_to_sftp()
+    except RemoteDiskFullError as e:
+        write_log("failure", e.uploaded, e.removed, error="Remote disk full (STATUS_DISK_FULL)")
+        sys.exit(1)
     except Exception as e:
         logger.exception("Sync failed")
         write_log("failure", 0, 0, error=str(e))

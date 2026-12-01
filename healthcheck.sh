@@ -13,6 +13,15 @@ if [ -f /app/container.env ]; then
     . /app/container.env
 fi
 LOG_FILE="${LOG_FILE:-/logs/sync.csv}"
+LOCK_FILE="${LOCK_FILE:-/tmp/sync.lock}"
+MAX_SYNC_MINUTES="${MAX_SYNC_MINUTES:-180}"
+
+# 2. Check for stale sync lock (e.g., stuck run)
+if [ -f "$LOCK_FILE" ] && [ -n "$(find "$LOCK_FILE" -mmin +"$MAX_SYNC_MINUTES" 2>/dev/null)" ]; then
+    echo "HEALTHCHECK ERROR: Sync lock $LOCK_FILE has been held for over ${MAX_SYNC_MINUTES}m" >&2
+    exit 1
+fi
+
 if [ -f "$LOG_FILE" ]; then
     python3 - "$LOG_FILE" <<'EOF'
 import csv
